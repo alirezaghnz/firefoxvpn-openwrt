@@ -1,0 +1,16 @@
+# Secrets and credentials
+.env
+.env.*
+!.env.example
+tokens.json
+pending.json
+config.toml
+*.token
+*.secret
+/secrets
+
+/target
+
+.vscode/
+.idea/
+.DS_Store
