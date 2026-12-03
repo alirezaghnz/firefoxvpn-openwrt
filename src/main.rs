@@ -38,11 +38,34 @@ fn main() {
         }
 
         Some("--proxy") => {
-            if let Err(error) = firefoxvpn_openwrt::proxy::start() {
+            let country_code = env::args()
+                .nth(2)
+                .unwrap_or_else(|| "REC".to_string())
+                .to_uppercase();
+
+            if country_code != "REC"
+                && (country_code.len() != 2
+                    || !country_code.chars().all(|c| c.is_ascii_alphabetic()))
+            {
+                eprintln!(
+                    "Invalid location. Use a two-letter country code, e.g. DE, US, or omit it for Recommended"
+                );
+                process::exit(1);
+            }
+
+            if country_code == "REC" {
+                println!("Using Mozilla Recommended Location.");
+            }
+
+            if let Err(error) = firefoxvpn_openwrt::proxy::start(
+                std::path::PathBuf::from(TOKEN_PATH),
+                &country_code,
+            ) {
                 eprintln!("Proxy error: {error}");
-                process::exit(1)
+                process::exit(1);
             }
         }
+
         Some("--auth-status") => {
             auth_status();
         }
@@ -63,6 +86,22 @@ fn main() {
         Some("--ensure-auth") => {
             ensure_auth();
         }
+        Some("--auth-daemon") => {
+            auth_daemon();
+        }
+        Some("--serverlist-test") => {
+            serverlist_test();
+        }
+        Some("--auth-manager-check") => {
+            auth_manager_check();
+        }
+        Some("--guardian-connect-test") => {
+            guardian_connect_test();
+        }
+        Some("--guardian-enroll") => {
+            guardian_enroll();
+        }
+
         Some(other) => {
             eprint!("Comman '{other}' doesn't exist.");
             eprint!("Run --help to see available commands.");
@@ -78,6 +117,7 @@ fn print_help() {
     println!("Commands:");
     println!("  --help         Show help");
     println!("  --version      Show version");
+    println!("  --serverlist-test <CODE>  Test server list and select a country");
     println!("  --self-check   Check runtime environment");
     println!("  --show-policy  Show routing policy");
     println!("  --enable-kill-switch  Enable Kill Switch");
@@ -86,8 +126,12 @@ fn print_help() {
     println!("  --login        Start Firefox Account authentication");
     println!("  --refresh      Refresh OAuth access token");
     println!("  --ensure-auth  Ensure valid OAuth authentication");
+    println!("  --auth-daemon  Run continuous OAuth token maintenance");
+    println!("  --auth-manager-check  Test in-memory token manager");
     println!("  --resume-login Resume pending authentication");
     println!("  --auth-status  Show Firefox Account authentication status");
+    println!("  --guardian-connect-test <CODE>  Test authenticated Fastly CONNECT");
+    println!("  --guardian-enroll  Enroll Firefox Account with Guardian");
     println!("  --logout       Remove locally stored authentication data");
 }
 
@@ -409,5 +453,217 @@ fn ensure_auth() {
             eprintln!("Authentication check failed: {error}");
             process::exit(1);
         }
+    }
+}
+
+fn auth_daemon() {
+    use firefoxvpn_openwrt::auth::manager::AuthManager;
+    use std::{path::PathBuf, thread, time::Duration};
+
+    println!("Firefox acc authetication daemon started.");
+
+    let _manager = match AuthManager::start(PathBuf::from(TOKEN_PATH)) {
+        Ok(manager) => {
+            println!("Authentication manager started successfully.");
+            if let Err(error) = manager.check_access_token() {
+                eprintln!("Access token check failed: {error}");
+                process::exit(1);
+            }
+            println!("Access token is available in memeory.");
+            manager
+        }
+        Err(error) => {
+            eprintln!("Failed to start authentication manager: {error}");
+            process::exit(1);
+        }
+    };
+
+    // Keep the main process alive while the manager
+    // maintains OAuth tokens in the background.
+    loop {
+        thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+fn auth_manager_check() {
+    use firefoxvpn_openwrt::auth::manager::AuthManager;
+
+    let manager = match AuthManager::start(Path::new(TOKEN_PATH).to_path_buf()) {
+        Ok(manager) => manager,
+        Err(error) => {
+            eprintln!("Failed to start AuthManager: {error}");
+            process::exit(1);
+        }
+    };
+
+    match manager.check_access_token() {
+        Ok(()) => {
+            println!("AuthManager: Ready");
+            println!("Access token: Available in memory");
+        }
+        Err(error) => {
+            eprintln!("AuthManager check failed: {error}");
+            process::exit(1);
+        }
+    }
+}
+
+fn serverlist_test() {
+    let country_code = match env::args().nth(2) {
+        Some(code) => code,
+        None => {
+            eprintln!("Usage: firefoxvpn-openwrt --serverlist-test <COUNTRY_CODE>");
+            process::exit(2);
+        }
+    };
+
+    println!("Mozilla VPN Server List");
+    println!("-----------------------");
+
+    let server_list = match firefoxvpn_openwrt::serverlist::client::fetch_server_list() {
+        Ok(list) => list,
+        Err(error) => {
+            eprintln!("Failed to fetch server list: {error}");
+            process::exit(1);
+        }
+    };
+
+    println!("Server list downloaded successfully.");
+    println!("Countries found: {}", server_list.data.len());
+
+    let server =
+        match firefoxvpn_openwrt::serverlist::client::select_server(&server_list, &country_code) {
+            Ok(server) => server,
+            Err(error) => {
+                eprintln!("Server selection failed: {error}");
+                process::exit(1);
+            }
+        };
+
+    println!();
+    println!("Selected server");
+    println!("---------------");
+    println!("Country code: {country_code}");
+    println!("Hostname: {}", server.hostname);
+    println!("Port: {}", server.port);
+}
+fn guardian_connect_test() {
+    let country_code = match env::args().nth(2) {
+        Some(code) => code,
+        None => {
+            eprintln!("Usage: firefoxvpn-openwrt --guardian-connect-test <COUNTRY_CODE>");
+            process::exit(2);
+        }
+    };
+
+    if let Err(error) = run_guardian_connect_test(&country_code) {
+        eprintln!("Guardian CONNECT test failed: {error}");
+        process::exit(1);
+    }
+}
+
+fn run_guardian_connect_test(country_code: &str) -> Result<(), String> {
+    use firefoxvpn_openwrt::{
+        auth::manager::AuthManager, guardian::client as guardian_client, proxy::http2,
+        serverlist::client as serverlist_client,
+    };
+
+    println!("Firefox IP Protection CONNECT Test");
+    println!("----------------------------------");
+
+    // 1. Load OAuth credentials and start token maintenance.
+    println!("[1/5] Loading Firefox Account credentials...");
+
+    let _auth_manager = AuthManager::start(std::path::PathBuf::from(TOKEN_PATH))?;
+
+    let access_token = _auth_manager.access_token()?;
+
+    println!("OAuth authentication is available.");
+
+    // 2. Verify Guardian access.
+    println!("[2/5] Checking Guardian entitlement...");
+
+    let _guardian_status = guardian_client::fetch_status(&access_token)?;
+
+    println!("Guardian status request successful.");
+
+    // 3. Obtain a fresh Guardian Proxy Pass.
+    println!("[3/5] Requesting Guardian Proxy Pass...");
+
+    let proxy_pass = guardian_client::fetch_proxy_pass(&access_token)?;
+
+    if proxy_pass.is_expired() {
+        return Err("Guardian returned an expired Proxy Pass".to_string());
+    }
+
+    println!("Guardian Proxy Pass received.");
+    println!("Proxy Pass lifetime: {} seconds", proxy_pass.lifetime_secs);
+
+    // The OAuth access token is no longer needed.
+    drop(access_token);
+
+    // 4. Download the server list and select the requested country.
+    println!("[4/5] Selecting Fastly server...");
+
+    let server_list = serverlist_client::fetch_server_list()?;
+
+    let selected = serverlist_client::select_server(&server_list, country_code)?;
+
+    println!("Selected country: {}", selected.country_name);
+    println!("Server: {}:{}", selected.hostname, selected.port);
+
+    // 5. Perform an authenticated HTTP/2 CONNECT probe.
+    println!("[5/5] Sending authenticated HTTP/2 CONNECT...");
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("Failed to create Tokio runtime: {error}"))?;
+
+    let status = runtime.block_on(http2::probe_connect(
+        &selected.hostname,
+        selected.port,
+        "example.com:80",
+        &proxy_pass.token,
+    ))?;
+
+    if !(200..300).contains(&status) {
+        return Err(format!("Fastly rejected CONNECT with HTTP {status}"));
+    }
+
+    println!();
+    println!("Fastly accepted the CONNECT request.");
+    println!("The probe connection was closed.");
+    println!("No router traffic has been redirected.");
+
+    Ok(())
+}
+fn guardian_enroll() {
+    use firefoxvpn_openwrt::{auth::manager::AuthManager, guardian::client as guardian_client};
+
+    println!("Firefox IP Protection Enrollment");
+    println!("--------------------------------");
+
+    let result = (|| -> Result<(), String> {
+        let auth_manager = AuthManager::start(std::path::PathBuf::from(TOKEN_PATH))?;
+
+        let access_token = auth_manager.access_token()?;
+
+        println!("OAuth authentication is available.");
+        println!("Submitting enrollment request to Guardian...");
+
+        let entitlement = guardian_client::activate(&access_token)?;
+
+        drop(access_token);
+
+        println!("Guardian enrollment accepted.");
+        println!("Limited bandwidth: {}", entitlement.limited_bandwidth);
+
+        Ok(())
+    })();
+
+    if let Err(error) = result {
+        eprintln!("Guardian enrollment failed: {error}");
+        process::exit(1);
     }
 }

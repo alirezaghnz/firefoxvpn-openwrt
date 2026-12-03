@@ -132,7 +132,7 @@ impl AuthFlow {
                 "Session is not verified and Firefox Accounts did not provide a supported verification method"
                     .to_string(),
             ),
-            
+
         }
     }
 

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 /// OAuth credentials required for persistent Firefox Account sessions.
 pub struct SavedTokens {
     pub access_token: String,

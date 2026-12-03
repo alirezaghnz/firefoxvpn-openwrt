@@ -1,6 +1,15 @@
-use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::thread;
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+};
+
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+
+use crate::proxy::{http2, service::ProxyService, tunnel};
 
 const SOCKS_VERSION: u8 = 0x05;
 
@@ -15,10 +24,6 @@ const IPV6: u8 = 0x04;
 
 const REP_SUCCESS: u8 = 0x00;
 const REP_GENERAL_FAILURE: u8 = 0x01;
-const REP_NETWORK_UNREACHABLE: u8 = 0x03;
-const REP_HOST_UNREACHABLE: u8 = 0x04;
-const REP_CONNECTION_REFUSED: u8 = 0x05;
-const REP_TTL_EXPIRED: u8 = 0x06;
 const REP_COMMAND_NOT_SUPPORTED: u8 = 0x07;
 const REP_ADDRESS_NOT_SUPPORTED: u8 = 0x08;
 
@@ -52,46 +57,69 @@ impl From<io::Error> for RequestError {
     }
 }
 
-pub fn start_listener(address: &str) -> io::Result<()> {
-    let listener = TcpListener::bind(address)?;
+/// Start the asynchronous SOCKS5 listener.
+pub fn start_listener(address: &str, service: Arc<ProxyService>) -> io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
 
-    println!("SOCKS5 proxy listening on {address}");
+    runtime.block_on(async move {
+        let proxy_host = service.server().hostname.clone();
+        let proxy_port = service.server().port;
 
-    for connection in listener.incoming() {
-        match connection {
-            Ok(stream) => {
-                let peer = stream.peer_addr()?;
+        println!("Establishing shared HTTP/2 session with {proxy_host}:{proxy_port}");
 
-                println!("Client connected: {peer}");
+        let session_manager = Arc::new(
+            http2::Http2SessionManager::connect(&proxy_host, proxy_port)
+                .await
+                .map_err(io::Error::other)?,
+        );
 
-                thread::spawn(move || {
-                    if let Err(error) = handle_client(stream) {
-                        eprintln!("Client {peer} error: {error}");
-                    }
+        let listener = TcpListener::bind(address).await?;
 
-                    println!("Client disconnected: {peer}");
-                });
-            }
+        println!("SOCKS5 listener started on {address}");
 
-            Err(error) => {
-                eprintln!("Accept failed: {error}");
+        loop {
+            match listener.accept().await {
+                Ok((stream, peer)) => {
+                    let service = Arc::clone(&service);
+                    let session_manager = Arc::clone(&session_manager);
+
+                    println!("Client connected: {peer}");
+
+                    tokio::spawn(async move {
+                        if let Err(error) = handle_client(stream, service, session_manager).await {
+                            eprintln!("Client {peer} error: {error}");
+                        }
+
+                        println!("Client disconnected: {peer}");
+                    });
+                }
+
+                Err(error) => {
+                    eprintln!("Accept failed: {error}");
+                }
             }
         }
-    }
-
-    Ok(())
+    })
 }
 
-fn handle_client(mut stream: TcpStream) -> io::Result<()> {
+/// Handle one SOCKS5 client.
+async fn handle_client(
+    mut stream: TcpStream,
+    service: Arc<ProxyService>,
+    session_manager: Arc<http2::Http2SessionManager>,
+) -> io::Result<()> {
     stream.set_nodelay(true)?;
 
-    handle_handshake(&mut stream)?;
+    // Step 1: SOCKS5 handshake.
+    handle_handshake(&mut stream).await?;
 
-    let request = match read_connect_request(&mut stream) {
+    // Step 2: Read the client's CONNECT request.
+    let request = match read_connect_request(&mut stream).await {
         Ok(request) => request,
-
         Err(error) => {
-            let _ = send_reply(&mut stream, error.reply_code, None);
+            let _ = send_reply(&mut stream, error.reply_code, None).await;
 
             return Err(error.source);
         }
@@ -99,33 +127,74 @@ fn handle_client(mut stream: TcpStream) -> io::Result<()> {
 
     println!("CONNECT requested: {}:{}", request.host, request.port);
 
-    let destination = match TcpStream::connect((request.host.as_str(), request.port)) {
-        Ok(destination) => destination,
-
+    // Step 3: Get the current Guardian Proxy Pass.
+    let proxy_pass = match service.proxy_pass_token() {
+        Ok(token) => token,
         Err(error) => {
-            let reply_code = map_connection_error(&error);
+            send_reply(&mut stream, REP_GENERAL_FAILURE, None).await?;
 
-            send_reply(&mut stream, reply_code, None)?;
-
-            return Err(error);
+            return Err(io::Error::other(error));
         }
     };
 
-    destination.set_nodelay(true)?;
+    // Step 4: Get the selected Fastly server.
+    let proxy_host = service.server().hostname.clone();
+    let proxy_port = service.server().port;
 
-    let bound_address = destination.local_addr()?;
+    // Step 5: Build the destination authority.
+    let target_authority = build_target_authority(&request.host, request.port);
 
-    send_reply(&mut stream, REP_SUCCESS, Some(bound_address))?;
+    println!(
+        "Opening CONNECT  stream through Fastly server: {}:{}",
+        proxy_host, proxy_port
+    );
 
-    println!("Connected to {}:{}", request.host, request.port);
+    // Step 6: Establish the authenticated HTTP/2 CONNECT tunnel.
+    let http2_tunnel = match session_manager
+        .open_tunnel(&target_authority, &proxy_pass)
+        .await
+    {
+        Ok(tunnel) => tunnel,
 
-    relay_data(stream, destination)
+        Err(error) => {
+            eprintln!("Fastly CONNECT failed: {error}");
+
+            send_reply(&mut stream, REP_GENERAL_FAILURE, None).await?;
+
+            return Err(io::Error::other(error));
+        }
+    };
+
+    // Step 7: Tell the SOCKS5 client that the connection succeeded.
+    send_reply(&mut stream, REP_SUCCESS, None).await?;
+
+    println!(
+        "SOCKS5 CONNECT established: {}:{}",
+        request.host, request.port
+    );
+
+    // Step 8: Relay data between the local client and HTTP/2 tunnel.
+    tunnel::relay(stream, http2_tunnel)
+        .await
+        .map_err(io::Error::other)?;
+
+    Ok(())
 }
 
-fn handle_handshake(stream: &mut TcpStream) -> io::Result<()> {
+/// Build the CONNECT authority, including IPv6 brackets when needed.
+fn build_target_authority(host: &str, port: u16) -> String {
+    if host.parse::<Ipv6Addr>().is_ok() {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Perform the SOCKS5 no-authentication handshake.
+async fn handle_handshake(stream: &mut TcpStream) -> io::Result<()> {
     let mut header = [0u8; 2];
 
-    stream.read_exact(&mut header)?;
+    stream.read_exact(&mut header).await?;
 
     let version = header[0];
     let method_count = header[1];
@@ -137,14 +206,29 @@ fn handle_handshake(stream: &mut TcpStream) -> io::Result<()> {
         ));
     }
 
+    if method_count == 0 {
+        stream
+            .write_all(&[SOCKS_VERSION, NO_ACCEPTABLE_METHODS])
+            .await?;
+
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Client offered no authentication methods",
+        ));
+    }
+
     let mut methods = vec![0u8; method_count as usize];
 
-    stream.read_exact(&mut methods)?;
+    stream.read_exact(&mut methods).await?;
 
     if methods.contains(&NO_AUTHENTICATION) {
-        stream.write_all(&[SOCKS_VERSION, NO_AUTHENTICATION])?;
+        stream
+            .write_all(&[SOCKS_VERSION, NO_AUTHENTICATION])
+            .await?;
     } else {
-        stream.write_all(&[SOCKS_VERSION, NO_ACCEPTABLE_METHODS])?;
+        stream
+            .write_all(&[SOCKS_VERSION, NO_ACCEPTABLE_METHODS])
+            .await?;
 
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -155,10 +239,11 @@ fn handle_handshake(stream: &mut TcpStream) -> io::Result<()> {
     Ok(())
 }
 
-fn read_connect_request(stream: &mut TcpStream) -> Result<ConnectRequest, RequestError> {
+/// Read a SOCKS5 CONNECT request.
+async fn read_connect_request(stream: &mut TcpStream) -> Result<ConnectRequest, RequestError> {
     let mut header = [0u8; 4];
 
-    stream.read_exact(&mut header)?;
+    stream.read_exact(&mut header).await?;
 
     let version = header[0];
     let command = header[1];
@@ -190,7 +275,7 @@ fn read_connect_request(stream: &mut TcpStream) -> Result<ConnectRequest, Reques
         IPV4 => {
             let mut address = [0u8; 4];
 
-            stream.read_exact(&mut address)?;
+            stream.read_exact(&mut address).await?;
 
             Ipv4Addr::from(address).to_string()
         }
@@ -198,7 +283,7 @@ fn read_connect_request(stream: &mut TcpStream) -> Result<ConnectRequest, Reques
         DOMAIN => {
             let mut length = [0u8; 1];
 
-            stream.read_exact(&mut length)?;
+            stream.read_exact(&mut length).await?;
 
             if length[0] == 0 {
                 return Err(RequestError::new(
@@ -209,7 +294,7 @@ fn read_connect_request(stream: &mut TcpStream) -> Result<ConnectRequest, Reques
 
             let mut domain = vec![0u8; length[0] as usize];
 
-            stream.read_exact(&mut domain)?;
+            stream.read_exact(&mut domain).await?;
 
             String::from_utf8(domain).map_err(|_| {
                 RequestError::new(REP_ADDRESS_NOT_SUPPORTED, "Invalid domain encoding")
@@ -219,7 +304,7 @@ fn read_connect_request(stream: &mut TcpStream) -> Result<ConnectRequest, Reques
         IPV6 => {
             let mut address = [0u8; 16];
 
-            stream.read_exact(&mut address)?;
+            stream.read_exact(&mut address).await?;
 
             Ipv6Addr::from(address).to_string()
         }
@@ -234,14 +319,22 @@ fn read_connect_request(stream: &mut TcpStream) -> Result<ConnectRequest, Reques
 
     let mut port_bytes = [0u8; 2];
 
-    stream.read_exact(&mut port_bytes)?;
+    stream.read_exact(&mut port_bytes).await?;
 
     let port = u16::from_be_bytes(port_bytes);
+
+    if port == 0 {
+        return Err(RequestError::new(
+            REP_GENERAL_FAILURE,
+            "Invalid destination port",
+        ));
+    }
 
     Ok(ConnectRequest { host, port })
 }
 
-fn send_reply(
+/// Send a SOCKS5 reply.
+async fn send_reply(
     stream: &mut TcpStream,
     reply_code: u8,
     bound_address: Option<SocketAddr>,
@@ -269,58 +362,5 @@ fn send_reply(
 
     response.extend_from_slice(&address.port().to_be_bytes());
 
-    stream.write_all(&response)
-}
-
-fn map_connection_error(error: &io::Error) -> u8 {
-    match error.kind() {
-        io::ErrorKind::ConnectionRefused => REP_CONNECTION_REFUSED,
-
-        io::ErrorKind::NetworkUnreachable => REP_NETWORK_UNREACHABLE,
-
-        io::ErrorKind::HostUnreachable => REP_HOST_UNREACHABLE,
-
-        io::ErrorKind::TimedOut => REP_TTL_EXPIRED,
-
-        _ => REP_GENERAL_FAILURE,
-    }
-}
-
-fn relay_data(client: TcpStream, destination: TcpStream) -> io::Result<()> {
-    let mut client_reader = client.try_clone()?;
-    let mut destination_reader = destination.try_clone()?;
-
-    let mut client_writer = client;
-    let mut destination_writer = destination;
-
-    println!("Starting bidirectional relay");
-
-    let client_to_destination = thread::spawn(move || {
-        let result = io::copy(&mut client_reader, &mut destination_writer);
-
-        let _ = destination_writer.shutdown(Shutdown::Write);
-
-        result
-    });
-
-    let destination_to_client = thread::spawn(move || {
-        let result = io::copy(&mut destination_reader, &mut client_writer);
-
-        let _ = client_writer.shutdown(Shutdown::Write);
-
-        result
-    });
-
-    let sent = client_to_destination
-        .join()
-        .map_err(|_| io::Error::other("Client-to-destination thread panicked"))??;
-
-    let received = destination_to_client
-        .join()
-        .map_err(|_| io::Error::other("Destination-to-client thread panicked"))??;
-
-    println!("Client -> Destination: {sent} bytes");
-    println!("Destination -> Client: {received} bytes");
-
-    Ok(())
+    stream.write_all(&response).await
 }

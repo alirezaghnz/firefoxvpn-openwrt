@@ -10,6 +10,7 @@ config.toml
 /secrets
 
 /target
+/data
 
 .vscode/
 .idea/
