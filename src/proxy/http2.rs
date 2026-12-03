@@ -211,7 +211,7 @@ impl Http2Session {
             return Err("Server did not negotiate HTTP/2".to_string());
         }
 
-        let (sender, connection) = h2::client::handshake(tls_stream)
+        let (sender, mut connection) = h2::client::handshake(tls_stream)
             .await
             .map_err(|error| format!("HTTP/2 handshake failed: {error}"))?;
 
@@ -240,7 +240,7 @@ impl Http2Session {
             }
         });
 
-        let keepalive_alive = Arc::clone(&alvie);
+        let keepalive_alive = Arc::clone(&alive);
 
         let keepalive_task = tokio::spawn(async move {
             loop {
