@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use h2::Ping;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -16,6 +17,7 @@ pub struct Http2Session {
     sender: h2::client::SendRequest<Bytes>,
     alive: Arc<AtomicBool>,
     connection_task: JoinHandle<()>,
+    keepalive_task: JoinHandle<()>,
 }
 
 // An individiual HTTP/2 CONNECT stream.
@@ -213,6 +215,11 @@ impl Http2Session {
             .await
             .map_err(|error| format!("HTTP/2 handshake failed: {error}"))?;
 
+        //Take the PING/PONG handle before moving the connection into a task
+        let mut ping_pong = connection
+            .ping_pong()
+            .ok_or_else(|| "Failed to initialize HTTP/2 keep alive".to_string())?;
+
         let alive = Arc::new(AtomicBool::new(true));
         let driver_alive = Arc::clone(&alive);
 
@@ -233,12 +240,48 @@ impl Http2Session {
             }
         });
 
+        let keepalive_alive = Arc::clone(&alvie);
+
+        let keepalive_task = tokio::spawn(async move {
+            loop {
+                // wait 20 sec between Ping frames.
+                tokio::time::sleep(Duration::from_secs(20)).await;
+
+                if !keepalive_alive.load(Ordering::Acquire) {
+                    break;
+                }
+
+                // send one ping and wait up to 5 sec for its pong
+
+                let result =
+                    tokio::time::timeout(Duration::from_secs(5), ping_pong.ping(Ping::opaque()))
+                        .await;
+
+                match result {
+                    Ok(Ok(_pong)) => {
+                        // Connection is responive.
+                    }
+                    Ok(Err(error)) => {
+                        eprintln!("[HTTP/2] keep alive failed: {error}");
+                        keepalive_alive.store(false, Ordering::Release);
+                        break;
+                    }
+                    Err(_) => {
+                        eprintln!("[HTTP/2] Keepalive PONG timed out.");
+                        keepalive_alive.store(false, Ordering::Release);
+                        break;
+                    }
+                }
+            }
+        });
+
         println!("Shared HTTP/2 session established.");
 
         Ok(Self {
             sender,
             alive,
             connection_task,
+            keepalive_task,
         })
     }
 
@@ -314,6 +357,7 @@ impl Http2Session {
 impl Drop for Http2Session {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
+        self.keepalive_task.abort();
         self.connection_task.abort();
     }
 }
