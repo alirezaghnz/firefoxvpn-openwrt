@@ -1,4 +1,4 @@
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -15,12 +15,13 @@ async fn forward_to_proxy<R>(
 where
     R: AsyncRead + Unpin,
 {
-    let mut buffer = vec![0u8; BUFFER_SIZE];
     let mut total = 0u64;
 
     loop {
+        let mut buffer = BytesMut::with_capacity(BUFFER_SIZE);
+
         let count = reader
-            .read(&mut buffer)
+            .read_buf(&mut buffer)
             .await
             .map_err(|error| format!("Local TCP read failed: {error}"))?;
 
@@ -32,12 +33,9 @@ where
             break;
         }
 
-        let mut offset = 0;
+        while !buffer.is_empty() {
+            let remaining = buffer.len();
 
-        while offset < count {
-            let remaining = count - offset;
-
-            // Request capacity for the remaining data.
             sender.reserve_capacity(remaining);
 
             let capacity = std::future::poll_fn(|cx| sender.poll_capacity(cx))
@@ -51,18 +49,16 @@ where
 
             let chunk_size = capacity.min(remaining);
 
+            // Split w/o copying the underlying data.
+            let chunk = buffer.split_to(chunk_size).freeze();
+
             sender
-                .send_data(
-                    Bytes::copy_from_slice(&buffer[offset..offset + chunk_size]),
-                    false,
-                )
+                .send_data(chunk, false)
                 .map_err(|error| format!("HTTP/2 send failed: {error}"))?;
 
-            offset += chunk_size;
             total += chunk_size as u64;
         }
     }
-
     Ok(total)
 }
 
