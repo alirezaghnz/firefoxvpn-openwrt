@@ -2,6 +2,7 @@ pub mod http2;
 pub mod service;
 pub mod socks5;
 pub mod tunnel;
+pub mod udp;
 
 use std::{io, path::PathBuf};
 
