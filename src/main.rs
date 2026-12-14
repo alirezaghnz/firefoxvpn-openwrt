@@ -56,14 +56,14 @@ fn main() {
             }
 
             if country_code == "REC" {
-                println!("Using Mozilla Recommended Location.");
+                log::info!("Using the recommended server location");
             }
 
             if let Err(error) = firefoxvpn_openwrt::proxy::start(
                 std::path::PathBuf::from(TOKEN_PATH),
                 &country_code,
             ) {
-                eprintln!("Proxy error: {error}");
+                log::error!("SOCKS5 proxy startup failed: {error}");
                 process::exit(1);
             }
         }
@@ -104,13 +104,16 @@ fn main() {
             guardian_enroll();
         }
 
+        Some("--tun") | Some("--tun-only") => {
+            tun_only();
+        }
+
         Some("--proxy-tun-test") => {
             proxy_tun_test();
         }
 
         Some(other) => {
-            eprint!("Comman '{other}' doesn't exist.");
-            eprint!("Run --help to see available commands.");
+            eprintln!("Unknown command: {other}. Run --help to see available commands.");
             process::exit(2);
         }
     }
@@ -139,9 +142,9 @@ fn print_help() {
     println!("  --guardian-connect-test <CODE>  Test authenticated Fastly CONNECT");
     println!("  --guardian-enroll  Enroll Firefox Account with Guardian");
     println!("  --logout       Remove locally stored authentication data");
-    println!("  --tun-test         Test raw TUN packet handling");
-    println!("  --tun-stack-test   Start userspace TCP/IP stack test");
-    println!("  --tun-proxy-test [COUNTRY_CODE]  Test TUN TCP through Guardian");
+    println!("  --proxy [COUNTRY_CODE]  Start SOCKS5-only mode");
+    println!("  --tun [COUNTRY_CODE]  Start TUN-only mode (does not open SOCKS5)");
+    println!("  --tun-only [COUNTRY_CODE]  Alias for --tun");
     println!("  --proxy-tun-test [COUNTRY_CODE]  Start SOCKS5 and TUN together");
 }
 
@@ -470,20 +473,19 @@ fn auth_daemon() {
     use firefoxvpn_openwrt::auth::manager::AuthManager;
     use std::{path::PathBuf, thread, time::Duration};
 
-    println!("Firefox acc authetication daemon started.");
+    log::info!("Firefox Account authentication daemon started");
 
     let _manager = match AuthManager::start(PathBuf::from(TOKEN_PATH)) {
         Ok(manager) => {
-            println!("Authentication manager started successfully.");
             if let Err(error) = manager.check_access_token() {
-                eprintln!("Access token check failed: {error}");
+                log::error!("Access token check failed: {error}");
                 process::exit(1);
             }
-            println!("Access token is available in memeory.");
+            log::info!("Authentication manager started; valid access token is available");
             manager
         }
         Err(error) => {
-            eprintln!("Failed to start authentication manager: {error}");
+            log::error!("Failed to start authentication manager: {error}");
             process::exit(1);
         }
     };
@@ -704,6 +706,31 @@ fn guardian_enroll() {
     }
 }
 
+fn tun_only() {
+    let country_code = env::args()
+        .nth(2)
+        .unwrap_or_else(|| "REC".to_string())
+        .to_uppercase();
+
+    if country_code != "REC"
+        && (country_code.len() != 2 || !country_code.chars().all(|c| c.is_ascii_alphabetic()))
+    {
+        eprintln!(
+            "Invalid location. Use a two-letter country code, e.g. DE, US, or omit it for Recommended"
+        );
+        process::exit(2);
+    }
+
+    log::info!("Starting TUN-only mode: {country_code}");
+    if let Err(error) = firefoxvpn_openwrt::proxy::start_tun_only(
+        std::path::PathBuf::from(TOKEN_PATH),
+        &country_code,
+    ) {
+        log::error!("TUN-only startup failed: {error}");
+        process::exit(1);
+    }
+}
+
 fn proxy_tun_test() {
     let country_code = env::args()
         .nth(2)
@@ -720,13 +747,13 @@ fn proxy_tun_test() {
         process::exit(2);
     }
 
-    println!("Starting combined SOCKS5 + TUN mode: {country_code}");
+    log::info!("Starting combined SOCKS5 + TUN mode: {country_code}");
 
     if let Err(error) = firefoxvpn_openwrt::proxy::start_with_tun(
         std::path::PathBuf::from(TOKEN_PATH),
         &country_code,
     ) {
-        eprintln!("Combined proxy startup failed: {error}");
+        log::error!("Combined proxy startup failed: {error}");
         process::exit(1);
     }
 }
