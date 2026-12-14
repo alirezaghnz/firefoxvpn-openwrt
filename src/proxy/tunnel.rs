@@ -1,6 +1,5 @@
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 use crate::proxy::http2::Http2Tunnel;
 
@@ -93,8 +92,11 @@ where
     Ok(total)
 }
 
-/// Bridge a local TCP connection to an established HTTP/2 CONNECT tunnel.
-pub async fn relay(local_stream: TcpStream, mut tunnel: Http2Tunnel) -> Result<(), String> {
+/// Bridge a TCP connection to an established HTTP/2 CONNECT tunnel.
+pub async fn relay<S>(local_stream: S, mut tunnel: Http2Tunnel) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (local_reader, local_writer) = tokio::io::split(local_stream);
 
     let send_stream = tunnel
@@ -112,8 +114,8 @@ pub async fn relay(local_stream: TcpStream, mut tunnel: Http2Tunnel) -> Result<(
 
     let (sent, received) = tokio::try_join!(upload, download)?;
 
-    println!("Tunnel upload: {sent} bytes");
-    println!("Tunnel download: {received} bytes");
+    log::debug!("TCP tunnel upload completed: {sent} bytes");
+    log::debug!("TCP tunnel download completed: {received} bytes");
 
     Ok(())
 }

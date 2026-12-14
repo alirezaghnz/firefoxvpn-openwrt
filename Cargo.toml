@@ -17,11 +17,28 @@ h2 = "0.4"
 webpki-roots = "1"
 http = "1"
 bytes = "1.12.2"
+libc = "0.2"
+netstack-smoltcp = "0.2.5"
+futures-util = { version = "0.3.34", features = ["sink"] }
+smoltcp = { version = "0.14", default-features = false, features = [
+    "auto-icmp-echo-reply",
+    "medium-ip",
+    "proto-ipv4",
+    "proto-ipv4-fragmentation",
+    "proto-ipv6",
+    "proto-ipv6-fragmentation",
+    "reassembly-buffer-count-4",
+    "reassembly-buffer-size-65536",
+    "socket-icmp",
+    "socket-tcp",
+    "socket-udp",
+] }
+log = "0.4"
 
 [dependencies.tokio]
 version = "1"
 default-features = false
-features = ["rt", "macros", "net", "io-util", "time", "sync"]
+features = ["rt", "macros", "net", "io-util", "time", "sync", "signal"]
 
 [dependencies.tokio-rustls]
 version = "0.26"

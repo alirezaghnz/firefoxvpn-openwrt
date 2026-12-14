@@ -44,7 +44,7 @@ impl ProxyPassManager {
                     let should_rotate = match shared_pass.read() {
                         Ok(pass) => pass.should_rotate(),
                         Err(_) => {
-                            eprintln!("Guardian Proxy Pass lock is unavailable");
+                            log::error!("Guardian Proxy Pass lock is unavailable; background rotation stopped");
                             break;
                         }
                     };
@@ -56,7 +56,7 @@ impl ProxyPassManager {
                     let access_token = match auth.access_token() {
                         Ok(token) => token,
                         Err(error) => {
-                            eprintln!("Guardian token refresh check failed: {error}");
+                            log::warn!("Guardian OAuth token check failed during Proxy Pass rotation: {error}");
                             thread::sleep(RETRY_INTERVAL);
                             continue;
                         }
@@ -69,19 +69,19 @@ impl ProxyPassManager {
                         Ok(pass) if !pass.is_expired() => match shared_pass.write() {
                             Ok(mut current_pass) => {
                                 *current_pass = pass;
-                                println!("Guardian Proxy Pass rotated successfully.");
+                                log::info!("Guardian Proxy Pass rotated successfully");
                             }
                             Err(_) => {
-                                eprintln!("Guardian Proxy Pass lock is unavailable");
+                                log::error!("Guardian Proxy Pass lock is unavailable; background rotation stopped");
                                 break;
                             }
                         },
                         Ok(_) => {
-                            eprintln!("Guardian returned an expired Proxy Pass");
+                            log::warn!("Guardian returned an expired Proxy Pass");
                             thread::sleep(RETRY_INTERVAL);
                         }
                         Err(error) => {
-                            eprintln!("Guardian Proxy Pass rotation failed: {error}");
+                            log::warn!("Guardian Proxy Pass rotation failed: {error}");
                             thread::sleep(RETRY_INTERVAL);
                         }
                     }

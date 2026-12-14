@@ -10,6 +10,7 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     sync::Arc,
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -18,13 +19,14 @@ use tokio::{
     net::{TcpStream, UdpSocket},
     sync::mpsc,
     task::JoinHandle,
+    time::Instant,
 };
 
 use crate::proxy::{
-    service::ProxyService,
+    context::ProxyContext,
     udp::{
         capsule::{MAX_UDP_PAYLOAD, encode_datagram, take_next_datagram},
-        session::{UdpHttp2Session, UdpHttp2Tunnel},
+        session::UdpHttp2Tunnel,
     },
 };
 
@@ -36,6 +38,11 @@ const SOCKS5_UDP_IPV6: u8 = 0x04;
 const MAX_FLOWS_PER_ASSOCIATION: usize = 16;
 const FLOW_QUEUE_CAPACITY: usize = 4;
 const UDP_BUFFER_SIZE: usize = 65_535;
+const UDP_FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const UDP_FLOW_CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
+const UDP_FRAGMENT_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_FRAGMENT_ASSEMBLIES: usize = 8;
+const UDP_DROP_LOG_INTERVAL: u64 = 64;
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 struct Destination {
@@ -45,7 +52,145 @@ struct Destination {
 
 struct FlowEntry {
     sender: mpsc::Sender<Bytes>,
-    task: JoinHandle<()>,
+    task: AbortOnDropTask,
+    last_activity: Instant,
+}
+
+struct AbortOnDropTask(Option<JoinHandle<()>>);
+
+impl AbortOnDropTask {
+    fn new(task: JoinHandle<()>) -> Self {
+        Self(Some(task))
+    }
+
+    fn is_finished(&self) -> bool {
+        self.0
+            .as_ref()
+            .map(|task| task.is_finished())
+            .unwrap_or(true)
+    }
+
+    fn abort(&self) {
+        if let Some(task) = &self.0 {
+            task.abort();
+        }
+    }
+
+    async fn abort_and_wait(mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for AbortOnDropTask {
+    fn drop(&mut self) {
+        if let Some(task) = &self.0 {
+            task.abort();
+        }
+    }
+}
+
+struct FragmentEntry {
+    next_sequence: u8,
+    payload: Vec<u8>,
+    updated_at: Instant,
+}
+
+#[derive(Default)]
+struct FragmentAssembler {
+    entries: HashMap<Destination, FragmentEntry>,
+}
+
+impl FragmentAssembler {
+    fn push(
+        &mut self,
+        destination: &Destination,
+        fragment: u8,
+        payload: &[u8],
+        now: Instant,
+    ) -> Result<Option<Vec<u8>>, String> {
+        if payload.len() > MAX_UDP_PAYLOAD {
+            return Err("UDP fragment exceeds the maximum payload size".to_string());
+        }
+
+        if fragment == 0 {
+            // An unfragmented packet supersedes any incomplete assembly for
+            // the same destination; never mix two independent datagrams.
+            self.entries.remove(destination);
+            return Ok(Some(payload.to_vec()));
+        }
+
+        let sequence = fragment & 0x7f;
+        let is_final = fragment & 0x80 != 0;
+        if sequence == 0 {
+            self.entries.remove(destination);
+            return Err("fragment sequence number zero is invalid".to_string());
+        }
+
+        if sequence == 1 {
+            self.entries.remove(destination);
+            if is_final {
+                return Ok(Some(payload.to_vec()));
+            }
+            if self.entries.len() >= MAX_FRAGMENT_ASSEMBLIES {
+                return Err("too many incomplete SOCKS5 UDP fragment assemblies".to_string());
+            }
+            self.entries.insert(
+                destination.clone(),
+                FragmentEntry {
+                    next_sequence: 2,
+                    payload: payload.to_vec(),
+                    updated_at: now,
+                },
+            );
+            return Ok(None);
+        }
+
+        // Remove the state while mutating it. This also ensures malformed
+        // sequences cannot leave a partially assembled datagram behind.
+        let Some(mut entry) = self.entries.remove(destination) else {
+            return Err("fragment arrived without an initial fragment".to_string());
+        };
+
+        if now.duration_since(entry.updated_at) > UDP_FRAGMENT_TIMEOUT {
+            return Err("SOCKS5 UDP fragment assembly expired".to_string());
+        }
+
+        if sequence != entry.next_sequence {
+            return Err("SOCKS5 UDP fragments arrived out of order".to_string());
+        }
+
+        let new_len = entry
+            .payload
+            .len()
+            .checked_add(payload.len())
+            .ok_or_else(|| "SOCKS5 UDP fragment length overflow".to_string())?;
+        if new_len > MAX_UDP_PAYLOAD {
+            return Err("reassembled UDP payload exceeds the maximum size".to_string());
+        }
+
+        entry.payload.extend_from_slice(payload);
+        entry.updated_at = now;
+
+        if is_final {
+            return Ok(Some(entry.payload));
+        }
+
+        if sequence == 127 {
+            return Err("SOCKS5 UDP fragment sequence space exhausted".to_string());
+        }
+
+        entry.next_sequence = sequence + 1;
+        self.entries.insert(destination.clone(), entry);
+        Ok(None)
+    }
+
+    fn retain_recent(&mut self, now: Instant) {
+        self.entries
+            .retain(|_, entry| now.duration_since(entry.updated_at) <= UDP_FRAGMENT_TIMEOUT);
+    }
 }
 
 /// Run one SOCKS5 UDP association until its TCP control connection closes.
@@ -59,8 +204,7 @@ pub async fn relay_association(
     mut control_stream: TcpStream,
     udp_socket: UdpSocket,
     expected_client_port: u16,
-    service: Arc<ProxyService>,
-    session: Arc<UdpHttp2Session>,
+    context: Arc<ProxyContext>,
 ) -> io::Result<()> {
     let tcp_peer = control_stream.peer_addr()?;
     let expected_ip = normalize_ip(tcp_peer.ip());
@@ -73,10 +217,15 @@ pub async fn relay_association(
 
     let udp_socket = Arc::new(udp_socket);
     let mut flows: HashMap<Destination, FlowEntry> = HashMap::new();
+    let mut fragments = FragmentAssembler::default();
     let mut udp_buffer = vec![0u8; UDP_BUFFER_SIZE];
     let mut control_probe = [0u8; 256];
+    let mut cleanup_interval = tokio::time::interval(UDP_FLOW_CLEANUP_INTERVAL);
+    cleanup_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut queue_drops = 0u64;
+    let mut flow_limit_drops = 0u64;
 
-    println!("SOCKS5 UDP association started for {tcp_peer}");
+    log::info!("SOCKS5 UDP association started for {tcp_peer}");
 
     loop {
         tokio::select! {
@@ -84,16 +233,14 @@ pub async fn relay_association(
             read_result = control_stream.read(&mut control_probe) => {
                 match read_result {
                     Ok(0) => {
-                        println!("SOCKS5 UDP control connection closed");
+                        log::debug!("SOCKS5 UDP control connection closed for {tcp_peer}");
                         break;
                     }
                     Ok(_) => {
-                        // No application data is expected on the control
-                        // channel after UDP ASSOCIATE. Consume it only so
-                        // that a close can still be detected on a later read.
+                        // No application data is expected on the control channel.
                     }
                     Err(error) => {
-                        eprintln!("SOCKS5 UDP control read failed: {error}");
+                        log::debug!("SOCKS5 UDP control read ended for {tcp_peer}: {error}");
                         break;
                     }
                 }
@@ -103,13 +250,11 @@ pub async fn relay_association(
                 let (packet_len, source) = match recv_result {
                     Ok(value) => value,
                     Err(error) => {
-                        eprintln!("SOCKS5 UDP receive failed: {error}");
+                        log::warn!("SOCKS5 UDP receive failed: {error}");
                         continue;
                     }
                 };
 
-                // RFC 1928 requires the relay to reject packets from an IP
-                // address other than the IP associated with the TCP client.
                 if normalize_ip(source.ip()) != expected_ip {
                     continue;
                 }
@@ -120,58 +265,70 @@ pub async fn relay_association(
                     }
                 } else {
                     client_udp_addr = Some(source);
-                    println!("SOCKS5 UDP client endpoint learned: {source}");
+                    log::debug!("SOCKS5 UDP client endpoint learned: {source}");
                 }
 
-                let (destination, payload) = match parse_socks5_udp_packet(&udp_buffer[..packet_len]) {
+                let (destination, fragment, payload) = match parse_socks5_udp_packet(&udp_buffer[..packet_len]) {
                     Ok(parsed) => parsed,
                     Err(error) => {
-                        // Invalid and fragmented packets are silently dropped,
-                        // as specified for a relay that does not support FRAG.
-                        eprintln!("Dropping invalid SOCKS5 UDP packet: {error}");
+                        log::trace!("Ignoring invalid SOCKS5 UDP packet: {error}");
                         continue;
                     }
                 };
 
-                // Remove completed flows before checking the per-association cap.
-                flows.retain(|_, flow| !flow.task.is_finished());
+                let now = Instant::now();
+                fragments.retain_recent(now);
+                let payload = match fragments.push(&destination, fragment, payload, now) {
+                    Ok(Some(payload)) => payload,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        log::trace!("Ignoring SOCKS5 UDP fragment: {error}");
+                        continue;
+                    }
+                };
+
+                flows.retain(|_, flow| {
+                    let expired = flow.task.is_finished()
+                        || now.duration_since(flow.last_activity) >= UDP_FLOW_IDLE_TIMEOUT;
+                    if expired && !flow.task.is_finished() {
+                        flow.task.abort();
+                    }
+                    !expired
+                });
 
                 if !flows.contains_key(&destination) {
                     if flows.len() >= MAX_FLOWS_PER_ASSOCIATION {
-                        eprintln!("Dropping UDP packet: association reached its flow limit");
+                        flow_limit_drops += 1;
+                        if flow_limit_drops % UDP_DROP_LOG_INTERVAL == 0 {
+                            log::warn!("Dropped {flow_limit_drops} SOCKS5 UDP datagrams because the association flow limit ({MAX_FLOWS_PER_ASSOCIATION}) was reached");
+                        }
                         continue;
                     }
-
-                    let proxy_pass = match service.proxy_pass_token() {
-                        Ok(token) => token,
-                        Err(error) => {
-                            eprintln!("Cannot obtain Guardian Proxy Pass for UDP: {error}");
-                            continue;
-                        }
-                    };
-
-                    // Each destination gets one persistent CONNECT-UDP stream.
-                    // The stream is reused for subsequent packets to that target.
-                    let http2_tunnel = match session
-                        .open_tunnel(&destination.host, destination.port, &proxy_pass)
-                        .await
-                    {
-                        Ok(tunnel) => tunnel,
-                        Err(error) => {
-                            eprintln!(
-                                "CONNECT-UDP failed for {}:{}: {error}",
-                                destination.host, destination.port
-                            );
-                            continue;
-                        }
-                    };
 
                     let (sender, receiver) = mpsc::channel(FLOW_QUEUE_CAPACITY);
                     let flow_socket = Arc::clone(&udp_socket);
                     let response_client = client_udp_addr.expect("client endpoint was set above");
                     let flow_destination = destination.clone();
+                    let target_host = flow_destination.host.clone();
+                    let target_port = flow_destination.port;
+                    let flow_context = Arc::clone(&context);
 
-                    let task = tokio::spawn(async move {
+                    // Negotiate each remote UDP stream independently. This
+                    // keeps the association reader responsive to unrelated
+                    // destinations while CONNECT-UDP is being established.
+                    let task = AbortOnDropTask::new(tokio::spawn(async move {
+                        let http2_tunnel = match flow_context
+                            .open_udp_tunnel(&target_host, target_port)
+                            .await
+                        {
+                            Ok(tunnel) => tunnel,
+                            Err(error) => {
+                                log::debug!("CONNECT-UDP unavailable for {target_host}:{target_port}: {error}");
+                                return;
+                            }
+                        };
+
+                        log::debug!("SOCKS5 UDP tunnel established for {target_host}:{target_port}");
                         if let Err(error) = run_flow(
                             http2_tunnel,
                             receiver,
@@ -179,33 +336,48 @@ pub async fn relay_association(
                             response_client,
                             flow_destination.clone(),
                         ).await {
-                            eprintln!(
-                                "UDP flow {}:{} ended: {error}",
-                                flow_destination.host, flow_destination.port
-                            );
+                            log::debug!("SOCKS5 UDP flow {}:{} ended: {error}", flow_destination.host, flow_destination.port);
                         }
-                    });
+                    }));
 
-                    flows.insert(destination.clone(), FlowEntry { sender, task });
-                    println!("SOCKS5 UDP flow opened: {}:{}", destination.host, destination.port);
+                    flows.insert(
+                        destination.clone(),
+                        FlowEntry { sender, task, last_activity: now },
+                    );
+                    log::debug!("Queued SOCKS5 UDP flow {}:{}", destination.host, destination.port);
                 }
 
-                if let Some(flow) = flows.get(&destination) {
-                    // UDP is best-effort. If a target is slow, drop a packet
-                    // rather than allowing an unbounded queue to grow.
-                    if flow.sender.try_send(Bytes::copy_from_slice(payload)).is_err() {
-                        // The flow may have closed or its bounded queue may be full.
+                if let Some(flow) = flows.get_mut(&destination) {
+                    flow.last_activity = now;
+                    if flow.sender.try_send(Bytes::from(payload)).is_err() {
+                        queue_drops += 1;
+                        if queue_drops % UDP_DROP_LOG_INTERVAL == 0 {
+                            log::warn!("Dropped {queue_drops} SOCKS5 UDP datagrams because flow queues were full or closed");
+                        }
                     }
                 }
+            }
+
+            _ = cleanup_interval.tick() => {
+                let now = Instant::now();
+                fragments.retain_recent(now);
+                flows.retain(|_, flow| {
+                    let expired = flow.task.is_finished()
+                        || now.duration_since(flow.last_activity) >= UDP_FLOW_IDLE_TIMEOUT;
+                    if expired && !flow.task.is_finished() {
+                        flow.task.abort();
+                    }
+                    !expired
+                });
             }
         }
     }
 
     for (_, flow) in flows.drain() {
-        flow.task.abort();
+        flow.task.abort_and_wait().await;
     }
 
-    println!("SOCKS5 UDP association stopped");
+    log::info!("SOCKS5 UDP association stopped for {tcp_peer}");
     Ok(())
 }
 
@@ -228,6 +400,97 @@ async fn run_flow(
         result = upload => result,
         result = download => result,
     }
+}
+
+/// A UDP response carrying its source and destination addresses.
+///
+/// The address order is the same as the smoltcp UDP writer:
+/// (payload, source, destination).
+pub(crate) type TunUdpResponse = (Vec<u8>, SocketAddr, SocketAddr);
+
+/// Relay one TUN UDP flow through a CONNECT-UDP HTTP/2 stream.
+///
+/// Outbound datagrams arrive through `outgoing_packets`.
+/// Inbound datagrams are sent to `responses`, together with the
+/// addresses needed to return them to the original TUN client.
+pub(crate) async fn relay_tun_flow(
+    tunnel: UdpHttp2Tunnel,
+    outgoing_packets: mpsc::Receiver<Bytes>,
+    responses: mpsc::Sender<TunUdpResponse>,
+    response_source: SocketAddr,
+    response_destination: SocketAddr,
+) -> Result<(), String> {
+    // Keep the HTTP/2 session alive for the lifetime of this flow.
+    let (send_stream, recv_stream, _session_guard) = tunnel.into_parts();
+
+    let mut outgoing_packets = outgoing_packets;
+
+    let upload = send_capsules(send_stream, &mut outgoing_packets);
+
+    let download = receive_tun_capsules(
+        recv_stream,
+        responses,
+        response_source,
+        response_destination,
+    );
+
+    // Stop both directions when either side closes.
+    tokio::select! {
+        result = upload => result,
+        result = download => result,
+    }
+}
+
+/// Receive DATAGRAM capsules and deliver their payloads to the TUN
+/// UDP dispatcher, preserving the original flow's address information.
+async fn receive_tun_capsules(
+    mut recv_stream: h2::RecvStream,
+    responses: mpsc::Sender<TunUdpResponse>,
+    response_source: SocketAddr,
+    response_destination: SocketAddr,
+) -> Result<(), String> {
+    let mut capsule_buffer = Vec::with_capacity(4096);
+    let mut response_drops = 0u64;
+
+    while let Some(chunk) = recv_stream.data().await {
+        let chunk = chunk.map_err(|error| format!("HTTP/2 DATA receive failed: {error}"))?;
+
+        let chunk_len = chunk.len();
+
+        capsule_buffer.extend_from_slice(&chunk);
+
+        // Release HTTP/2 receive capacity after consuming the DATA frame.
+        if chunk_len != 0 {
+            recv_stream
+                .flow_control()
+                .release_capacity(chunk_len)
+                .map_err(|error| format!("HTTP/2 receive flow-control error: {error}"))?;
+        }
+
+        // A single HTTP/2 DATA frame may contain multiple capsules.
+        while let Some(payload) = take_next_datagram(&mut capsule_buffer)? {
+            // UDP is best-effort. Do not block the HTTP/2 receive loop
+            // when the bounded TUN response queue is full.
+            if responses
+                .try_send((payload, response_source, response_destination))
+                .is_err()
+            {
+                response_drops += 1;
+                if response_drops % UDP_DROP_LOG_INTERVAL == 0 {
+                    log::warn!(
+                        "Dropped {response_drops} UDP responses because the TUN response queue was full or closed"
+                    );
+                }
+            }
+        }
+
+        // Bound memory if a peer keeps sending an incomplete capsule.
+        if capsule_buffer.len() > MAX_UDP_PAYLOAD + 32 {
+            return Err("Incomplete Capsule buffer exceeded its size limit".to_string());
+        }
+    }
+
+    Err("CONNECT-UDP receive stream closed".to_string())
 }
 
 async fn send_capsules(
@@ -307,7 +570,7 @@ async fn receive_capsules(
             // A too-large response or a transient local UDP error drops this
             // datagram; it must not tear down the shared HTTP/2 session.
             if let Err(error) = udp_socket.send_to(&response, client_address).await {
-                eprintln!("Dropping local SOCKS5 UDP response: {error}");
+                log::debug!("Dropping local SOCKS5 UDP response: {error}");
             }
         }
 
@@ -321,7 +584,7 @@ async fn receive_capsules(
     Err("CONNECT-UDP receive stream closed".to_string())
 }
 
-fn parse_socks5_udp_packet(packet: &[u8]) -> Result<(Destination, &[u8]), String> {
+fn parse_socks5_udp_packet(packet: &[u8]) -> Result<(Destination, u8, &[u8]), String> {
     if packet.len() < 4 {
         return Err("packet is shorter than the SOCKS5 UDP header".to_string());
     }
@@ -330,12 +593,9 @@ fn parse_socks5_udp_packet(packet: &[u8]) -> Result<(Destination, &[u8]), String
         return Err("RSV field is not zero".to_string());
     }
 
-    // Fragment reassembly is optional in RFC 1928. This first implementation
-    // deliberately supports only standalone datagrams (FRAG = 0).
-    if packet[2] != 0 {
-        return Err("fragmented UDP datagrams are not supported".to_string());
-    }
-
+    // RFC 1928: high bit marks the final fragment; low seven bits carry
+    // the fragment sequence number. Reassembly is performed per association.
+    let fragment = packet[2];
     let address_type = packet[3];
     let mut offset = 4usize;
 
@@ -407,7 +667,7 @@ fn parse_socks5_udp_packet(packet: &[u8]) -> Result<(Destination, &[u8]), String
         return Err("UDP payload exceeds the maximum supported size".to_string());
     }
 
-    Ok((Destination { host, port }, payload))
+    Ok((Destination { host, port }, fragment, payload))
 }
 
 fn encode_socks5_udp_packet(host: &str, port: u16, payload: &[u8]) -> Result<Vec<u8>, String> {
@@ -485,10 +745,17 @@ mod tests {
     #[test]
     fn parses_ipv4_udp_packet() {
         let packet = [0, 0, 0, SOCKS5_UDP_IPV4, 192, 0, 2, 1, 0x01, 0xbb, 1, 2, 3];
-        let (destination, payload) = parse_socks5_udp_packet(&packet).unwrap();
+        let (destination, fragment, payload) = parse_socks5_udp_packet(&packet).unwrap();
+        assert_eq!(fragment, 0);
         assert_eq!(destination.host, "192.0.2.1");
         assert_eq!(destination.port, 443);
         assert_eq!(payload, &[1, 2, 3]);
+    }
+
+    #[test]
+    fn rejects_nonzero_reserved_field() {
+        let packet = [0, 1, 0, SOCKS5_UDP_IPV4, 192, 0, 2, 1, 0x01, 0xbb, 1];
+        assert!(parse_socks5_udp_packet(&packet).is_err());
     }
 
     #[test]
@@ -514,7 +781,8 @@ mod tests {
             0x35,
             9,
         ];
-        let (destination, payload) = parse_socks5_udp_packet(&packet).unwrap();
+        let (destination, fragment, payload) = parse_socks5_udp_packet(&packet).unwrap();
+        assert_eq!(fragment, 0);
         assert_eq!(destination.host, "example.com");
         assert_eq!(destination.port, 53);
         assert_eq!(payload, &[9]);
@@ -527,16 +795,78 @@ mod tests {
         packet.extend_from_slice(&53u16.to_be_bytes());
         packet.extend_from_slice(&[7, 8]);
 
-        let (destination, payload) = parse_socks5_udp_packet(&packet).unwrap();
+        let (destination, fragment, payload) = parse_socks5_udp_packet(&packet).unwrap();
+        assert_eq!(fragment, 0);
         assert_eq!(destination.host, "::1");
         assert_eq!(destination.port, 53);
         assert_eq!(payload, &[7, 8]);
     }
 
     #[test]
-    fn drops_nonzero_fragment_field() {
-        let packet = [0, 0, 1, SOCKS5_UDP_IPV4, 192, 0, 2, 1, 0, 53];
-        assert!(parse_socks5_udp_packet(&packet).is_err());
+    fn parses_fragment_field_for_reassembly() {
+        let packet = [0, 0, 0x81, SOCKS5_UDP_IPV4, 192, 0, 2, 1, 0, 53, 7];
+        let (destination, fragment, payload) = parse_socks5_udp_packet(&packet).unwrap();
+        assert_eq!(destination.host, "192.0.2.1");
+        assert_eq!(fragment, 0x81);
+        assert_eq!(payload, &[7]);
+    }
+
+    #[test]
+    fn reassembles_ordered_udp_fragments() {
+        let destination = Destination {
+            host: "example.com".into(),
+            port: 53,
+        };
+        let mut assembler = FragmentAssembler::default();
+        let now = Instant::now();
+
+        assert_eq!(assembler.push(&destination, 1, &[1, 2], now).unwrap(), None);
+        assert_eq!(
+            assembler.push(&destination, 0x82, &[3, 4], now).unwrap(),
+            Some(vec![1, 2, 3, 4])
+        );
+        assert!(assembler.entries.is_empty());
+    }
+
+    #[test]
+    fn unfragmented_datagram_discards_pending_fragments() {
+        let destination = Destination {
+            host: "example.com".into(),
+            port: 53,
+        };
+        let mut assembler = FragmentAssembler::default();
+        let now = Instant::now();
+
+        assert_eq!(assembler.push(&destination, 1, &[1, 2], now).unwrap(), None);
+        assert_eq!(
+            assembler.push(&destination, 0, &[9], now).unwrap(),
+            Some(vec![9])
+        );
+        assert!(assembler.entries.is_empty());
+    }
+
+    #[test]
+    fn rejects_out_of_order_udp_fragments() {
+        let destination = Destination {
+            host: "example.com".into(),
+            port: 53,
+        };
+        let mut assembler = FragmentAssembler::default();
+        let now = Instant::now();
+
+        assert_eq!(assembler.push(&destination, 1, &[1], now).unwrap(), None);
+        assert!(assembler.push(&destination, 3, &[2], now).is_err());
+        assert!(assembler.entries.is_empty());
+    }
+
+    #[test]
+    fn encodes_ipv6_socks5_udp_response() {
+        let packet = encode_socks5_udp_packet("2001:db8::1", 5353, &[4, 5]).unwrap();
+        assert_eq!(&packet[..4], &[0, 0, 0, SOCKS5_UDP_IPV6]);
+        let expected_ip = "2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap();
+        assert_eq!(&packet[4..20], &expected_ip.octets()[..]);
+        assert_eq!(&packet[20..22], &5353u16.to_be_bytes());
+        assert_eq!(&packet[22..], &[4, 5]);
     }
 
     #[test]

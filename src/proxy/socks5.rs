@@ -9,13 +9,7 @@ use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
 };
 
-use crate::proxy::{
-    http2,
-    service::ProxyService,
-    tunnel,
-    udp::{session::UdpHttp2Session, tunnel as udp_tunnel},
-};
-
+use crate::proxy::{context::ProxyContext, tunnel, udp::tunnel as udp_tunnel};
 const SOCKS_VERSION: u8 = 0x05;
 
 const NO_AUTHENTICATION: u8 = 0x00;
@@ -71,79 +65,37 @@ impl From<io::Error> for RequestError {
     }
 }
 
-/// Start the asynchronous SOCKS5 listener.
-pub fn start_listener(address: &str, service: Arc<ProxyService>) -> io::Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+/// Run the asynchronous SOCKS5 listener using a shared ProxyContext.
+pub async fn run_listener(address: &str, context: Arc<ProxyContext>) -> io::Result<()> {
+    let listener = TcpListener::bind(address).await?;
 
-    runtime.block_on(async move {
-        let proxy_host = service.server().hostname.clone();
-        let proxy_port = service.server().port;
+    log::info!("SOCKS5 listener started on {address}");
 
-        println!("Establishing shared HTTP/2 session with {proxy_host}:{proxy_port}");
+    loop {
+        match listener.accept().await {
+            Ok((stream, peer)) => {
+                let context = Arc::clone(&context);
 
-        let session_manager = Arc::new(
-            http2::Http2SessionManager::connect(&proxy_host, proxy_port)
-                .await
-                .map_err(io::Error::other)?,
-        );
+                log::debug!("SOCKS5 client connected: {peer}");
 
-        let udp_session = match UdpHttp2Session::connect(&proxy_host, proxy_port).await {
-            Ok(session) => {
-                println!("[UDP HTTP/2] Dedicated session established: {proxy_host}:{proxy_port}");
+                tokio::spawn(async move {
+                    if let Err(error) = handle_client(stream, context).await {
+                        log::warn!("SOCKS5 client {peer} failed: {error}");
+                    }
 
-                Some(Arc::new(session))
+                    log::debug!("SOCKS5 client disconnected: {peer}");
+                });
             }
+
             Err(error) => {
-                eprintln!(
-                    "[UDP HTTP/2] Could not establish session. \
-             TCP CONNECT remains available: {error}"
-                );
-
-                None
-            }
-        };
-
-        let listener = TcpListener::bind(address).await?;
-
-        println!("SOCKS5 listener started on {address}");
-
-        loop {
-            match listener.accept().await {
-                Ok((stream, peer)) => {
-                    let service = Arc::clone(&service);
-                    let session_manager = Arc::clone(&session_manager);
-                    let udp_session = udp_session.clone();
-
-                    println!("Client connected: {peer}");
-
-                    tokio::spawn(async move {
-                        if let Err(error) =
-                            handle_client(stream, service, session_manager, udp_session).await
-                        {
-                            eprintln!("Client {peer} error: {error}");
-                        }
-
-                        println!("Client disconnected: {peer}");
-                    });
-                }
-
-                Err(error) => {
-                    eprintln!("Accept failed: {error}");
-                }
+                log::warn!("SOCKS5 accept failed: {error}");
             }
         }
-    })
+    }
 }
 
 /// Handle one SOCKS5 client.
-async fn handle_client(
-    mut stream: TcpStream,
-    service: Arc<ProxyService>,
-    session_manager: Arc<http2::Http2SessionManager>,
-    udp_session: Option<Arc<UdpHttp2Session>>,
-) -> io::Result<()> {
+async fn handle_client(mut stream: TcpStream, context: Arc<ProxyContext>) -> io::Result<()> {
     stream.set_nodelay(true)?;
 
     // Step 1: SOCKS5 handshake.
@@ -159,19 +111,11 @@ async fn handle_client(
         }
     };
 
-    // Step 3: Dispatch the req command
+    // Step 3: Dispatch the requested command.
     match request.command {
-        SocksCommand::Connect => handle_connect(stream, request, service, session_manager).await,
+        SocksCommand::Connect => handle_connect(stream, request, context).await,
 
-        SocksCommand::UdpAssociate => match udp_session {
-            Some(udp_session) => handle_udp_associate(stream, request, service, udp_session).await,
-
-            None => {
-                send_reply(&mut stream, REP_GENERAL_FAILURE, None).await?;
-
-                Err(io::Error::other("UDP HTTP/2 session is unavailable"))
-            }
-        },
+        SocksCommand::UdpAssociate => handle_udp_associate(stream, request, context).await,
     }
 }
 
@@ -179,43 +123,25 @@ async fn handle_client(
 async fn handle_connect(
     mut stream: TcpStream,
     request: SocksRequest,
-    service: Arc<ProxyService>,
-    session_manager: Arc<http2::Http2SessionManager>,
+    context: Arc<ProxyContext>,
 ) -> io::Result<()> {
-    println!("CONNECT requested: {}:{}", request.host, request.port);
-
-    // Step 1: Get the current Guardian Proxy Pass.
-    let proxy_pass = match service.proxy_pass_token() {
-        Ok(token) => token,
-
-        Err(error) => {
-            send_reply(&mut stream, REP_GENERAL_FAILURE, None).await?;
-
-            return Err(io::Error::other(error));
-        }
-    };
-
-    // Step 2: Get the selected Fastly server.
-    let proxy_host = service.server().hostname.clone();
-    let proxy_port = service.server().port;
-
-    // Step 3: Build the destination authority.
-    let target_authority = build_target_authority(&request.host, request.port);
-
-    println!(
-        "Opening CONNECT stream through Fastly server: {}:{}",
-        proxy_host, proxy_port
+    log::debug!(
+        "SOCKS5 CONNECT requested: {}:{}",
+        request.host,
+        request.port
     );
 
-    // Step 4: Establish the authenticated HTTP/2 CONNECT tunnel.
-    let http2_tunnel = match session_manager
-        .open_tunnel(&target_authority, &proxy_pass)
-        .await
-    {
+    // Step 1: Build the destination authority.
+    let target_authority = build_target_authority(&request.host, request.port);
+
+    log::debug!("Opening HTTP/2 CONNECT for {target_authority}");
+
+    // Step 2: Open an authenticated HTTP/2 CONNECT stream.
+    let http2_tunnel = match context.open_tunnel(&target_authority).await {
         Ok(tunnel) => tunnel,
 
         Err(error) => {
-            eprintln!("Fastly CONNECT failed: {error}");
+            log::warn!("HTTP/2 CONNECT failed for {target_authority}: {error}");
 
             send_reply(&mut stream, REP_GENERAL_FAILURE, None).await?;
 
@@ -223,15 +149,16 @@ async fn handle_connect(
         }
     };
 
-    // Step 5: Tell the SOCKS5 client that the connection succeeded.
+    // Step 3: Notify the SOCKS5 client that the connection succeeded.
     send_reply(&mut stream, REP_SUCCESS, None).await?;
 
-    println!(
+    log::debug!(
         "SOCKS5 CONNECT established: {}:{}",
-        request.host, request.port
+        request.host,
+        request.port
     );
 
-    // Step 6: Relay data between the local client and HTTP/2 tunnel.
+    // Step 4: Relay data in both directions.
     tunnel::relay(stream, http2_tunnel)
         .await
         .map_err(io::Error::other)?;
@@ -240,15 +167,19 @@ async fn handle_connect(
 }
 
 //Handle a SOCKS5 UDP Associate req
+// Handle a SOCKS5 UDP ASSOCIATE request.
 async fn handle_udp_associate(
     mut stream: TcpStream,
     request: SocksRequest,
-    service: Arc<ProxyService>,
-    udp_session: Arc<UdpHttp2Session>,
+    context: Arc<ProxyContext>,
 ) -> io::Result<()> {
-    println!("UDP ASSOCIATE requested: {}:{}", request.host, request.port);
+    log::debug!(
+        "SOCKS5 UDP ASSOCIATE requested: {}:{}",
+        request.host,
+        request.port
+    );
 
-    // step 1 - get the local address of the accepted TCP connection
+    // Step 1: Get the local address of the accepted TCP connection.
     let local_address = match stream.local_addr() {
         Ok(address) => address,
 
@@ -258,8 +189,6 @@ async fn handle_udp_associate(
         }
     };
 
-    // We need a concrete local address to advertise to the SOCKS5 client.
-    // A wildcard address such as 0.0.0.0 cannot be used as the relay address.
     if local_address.ip().is_unspecified() {
         let _ = send_reply(&mut stream, REP_GENERAL_FAILURE, None).await;
 
@@ -269,28 +198,25 @@ async fn handle_udp_associate(
         ));
     }
 
-    // step 2 - Build a UDP bind address on the same local interface.
+    // Step 2: Build a UDP bind address on the same local interface.
     let udp_bind_address = udp_tunnel::udp_bind_address_for_tcp(local_address);
 
-    //step 3 - Bind the UDP relay socket.
-
+    // Step 3: Bind the UDP relay socket.
     let udp_socket = match UdpSocket::bind(udp_bind_address).await {
         Ok(socket) => socket,
 
         Err(error) => {
             let _ = send_reply(&mut stream, REP_GENERAL_FAILURE, None).await;
-
             return Err(error);
         }
     };
 
-    // step 4 - get the actual address and ephemeral port assigned by the OS
+    // Step 4: Get the actual address and assigned port.
     let bound_address = match udp_socket.local_addr() {
         Ok(address) => address,
 
         Err(error) => {
             let _ = send_reply(&mut stream, REP_GENERAL_FAILURE, None).await;
-
             return Err(error);
         }
     };
@@ -304,15 +230,15 @@ async fn handle_udp_associate(
         ));
     }
 
-    // step 5 - tell the SOCKS5 client where to send UDP datatgrams.
+    // Step 5: Tell the SOCKS5 client where to send UDP datagrams.
     send_reply(&mut stream, REP_SUCCESS, Some(bound_address)).await?;
 
-    println!("SOCKS5 UDP relay listening on {bound_address}");
+    log::info!("SOCKS5 UDP relay listening on {bound_address}");
 
-    // step 6 - start the UDP <-> MASQUE relay
-
-    udp_tunnel::relay_association(stream, udp_socket, request.port, service, udp_session).await
+    // Step 6: Start the UDP <-> MASQUE relay.
+    udp_tunnel::relay_association(stream, udp_socket, request.port, context).await
 }
+
 /// Build the CONNECT authority, including IPv6 brackets when needed.
 fn build_target_authority(host: &str, port: u16) -> String {
     if host.parse::<Ipv6Addr>().is_ok() {

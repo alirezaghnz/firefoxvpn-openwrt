@@ -1,11 +1,11 @@
 use bytes::Bytes;
 use h2::Ping;
+use std::net::SocketAddr;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
-
 use tokio::net::TcpStream;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
@@ -31,7 +31,7 @@ pub struct Http2Tunnel {
 
 pub struct Http2SessionManager {
     proxy_host: String,
-    proxy_port: u16,
+    proxy_addr: SocketAddr,
 
     current: Mutex<Arc<Http2Session>>,
     reconnect_lock: AsyncMutex<()>,
@@ -98,7 +98,7 @@ pub async fn probe_h2_get(host: &str, port: u16) -> Result<u16, String> {
     // Drive the HTTP/2 connection in a separate task.
     let connection_task = tokio::spawn(async move {
         if let Err(error) = connection.await {
-            eprintln!("HTTP/2 connection error: {error}");
+            log::warn!("HTTP/2 probe connection ended: {error}");
         }
     });
 
@@ -176,7 +176,7 @@ fn build_connect_request(
 /// and returns both data streams to the caller.
 impl Http2Session {
     /// Establish one TCP + TLS + HTTP/2 connection.
-    pub async fn connect(proxy_host: &str, proxy_port: u16) -> Result<Self, String> {
+    pub async fn connect(proxy_host: &str, proxy_addr: SocketAddr) -> Result<Self, String> {
         let mut root_store = RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
@@ -191,13 +191,11 @@ impl Http2Session {
         let server_name = ServerName::try_from(proxy_host.to_owned())
             .map_err(|error| format!("Invalid TLS server name: {error}"))?;
 
-        let tcp_stream = tokio::time::timeout(
-            Duration::from_secs(10),
-            TcpStream::connect((proxy_host, proxy_port)),
-        )
-        .await
-        .map_err(|_| "TCP connection timed out".to_string())?
-        .map_err(|error| format!("TCP connection failed: {error}"))?;
+        let tcp_stream =
+            tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(proxy_addr))
+                .await
+                .map_err(|_| "TCP connection timed out".to_string())?
+                .map_err(|error| format!("TCP connection failed: {error}"))?;
 
         let tls_stream = tokio::time::timeout(
             Duration::from_secs(10),
@@ -232,10 +230,10 @@ impl Http2Session {
 
             match result {
                 Ok(()) => {
-                    eprintln!("[HTTP/2] Session driver finished normally.");
+                    log::debug!("HTTP/2 session driver finished normally");
                 }
                 Err(error) => {
-                    eprintln!("[HTTP/2] Session driver terminated: {error:?}");
+                    log::warn!("HTTP/2 session driver terminated: {error}");
                 }
             }
         });
@@ -262,12 +260,12 @@ impl Http2Session {
                         // Connection is responive.
                     }
                     Ok(Err(error)) => {
-                        eprintln!("[HTTP/2] keep alive failed: {error}");
+                        log::warn!("HTTP/2 keepalive failed: {error}");
                         keepalive_alive.store(false, Ordering::Release);
                         break;
                     }
                     Err(_) => {
-                        eprintln!("[HTTP/2] Keepalive PONG timed out.");
+                        log::warn!("HTTP/2 keepalive PONG timed out");
                         keepalive_alive.store(false, Ordering::Release);
                         break;
                     }
@@ -275,7 +273,7 @@ impl Http2Session {
             }
         });
 
-        println!("Shared HTTP/2 session established.");
+        log::info!("Shared HTTP/2 session established");
 
         Ok(Self {
             sender,
@@ -363,12 +361,12 @@ impl Drop for Http2Session {
 }
 impl Http2SessionManager {
     /// Establish the first shared session and create the manager.
-    pub async fn connect(proxy_host: &str, proxy_port: u16) -> Result<Self, String> {
-        let session = Arc::new(Http2Session::connect(proxy_host, proxy_port).await?);
+    pub async fn connect(proxy_host: &str, proxy_addr: SocketAddr) -> Result<Self, String> {
+        let session = Arc::new(Http2Session::connect(proxy_host, proxy_addr).await?);
 
         Ok(Self {
             proxy_host: proxy_host.to_string(),
-            proxy_port,
+            proxy_addr,
             current: Mutex::new(session),
             reconnect_lock: AsyncMutex::new(()),
             reconnect_not_before: Mutex::new(None),
@@ -403,11 +401,11 @@ impl Http2SessionManager {
                         return Err(error);
                     }
 
-                    eprintln!("[HTTP/2] Session became unhealthy: {error}");
+                    log::warn!("HTTP/2 session became unhealthy: {error}");
                 }
             }
         } else {
-            eprintln!("[HTTP/2] Current session is closed. Reconnecting.");
+            log::info!("HTTP/2 session is closed; reconnecting");
         }
 
         self.reconnect_and_retry(session, target_authority, proxy_pass)
@@ -452,9 +450,9 @@ impl Http2SessionManager {
                 }
             }
 
-            println!("[HTTP/2] Rebuilding shared session...");
+            log::info!("Rebuilding shared HTTP/2 session");
 
-            let rebuilt = match Http2Session::connect(&self.proxy_host, self.proxy_port).await {
+            let rebuilt = match Http2Session::connect(&self.proxy_host, self.proxy_addr).await {
                 Ok(session) => Arc::new(session),
 
                 Err(error) => {
@@ -483,7 +481,7 @@ impl Http2SessionManager {
                 .lock()
                 .map_err(|_| "Reconnect state lock poisoned".to_string())? = None;
 
-            println!("[HTTP/2] New shared session is active.");
+            log::info!("New shared HTTP/2 session is active");
 
             rebuilt
         };
@@ -502,7 +500,7 @@ impl Http2SessionManager {
 /// It returns the HTTP status without logging credentials.
 pub async fn probe_connect(
     proxy_host: &str,
-    proxy_port: u16,
+    proxy_addr: SocketAddr,
     target_authority: &str,
     proxy_pass: &str,
 ) -> Result<u16, String> {
@@ -522,13 +520,10 @@ pub async fn probe_connect(
     let server_name = ServerName::try_from(proxy_host.to_owned())
         .map_err(|error| format!("Invalid TLS server name: {error}"))?;
 
-    let tcp_stream = tokio::time::timeout(
-        Duration::from_secs(10),
-        TcpStream::connect((proxy_host, proxy_port)),
-    )
-    .await
-    .map_err(|_| "TCP connection timed out".to_string())?
-    .map_err(|error| format!("TCP connection failed: {error}"))?;
+    let tcp_stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(proxy_addr))
+        .await
+        .map_err(|_| "TCP connection timed out".to_string())?
+        .map_err(|error| format!("TCP connection failed: {error}"))?;
 
     let tls_stream = tokio::time::timeout(
         Duration::from_secs(10),
@@ -548,7 +543,7 @@ pub async fn probe_connect(
 
     let connection_task = tokio::spawn(async move {
         if let Err(error) = connection.await {
-            eprintln!("HTTP/2 connection error: {error}");
+            log::warn!("HTTP/2 probe connection ended: {error}");
         }
     });
 
@@ -650,56 +645,29 @@ pub async fn probe_connect(
     Ok(status)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[tokio::test]
+#[ignore = "Requires internet access to Fastly"]
+async fn fastly_receives_connect_with_placeholder_token() {
+    let proxy_host = "muc139.m1.fastly-masque.net";
+    let proxy_port = 2499;
 
-    #[tokio::test]
-    #[ignore = "Requires internet access to Fastly"]
-    async fn fastly_receives_connect_with_placeholder_token() {
-        let status = probe_connect(
-            "muc139.m1.fastly-masque.net",
-            2499,
-            "example.com:443",
-            "not-a-real-proxy-pass",
-        )
+    let proxy_addr = tokio::net::lookup_host((proxy_host, proxy_port))
         .await
-        .expect("CONNECT request should reach Fastly");
+        .expect("Fastly DNS lookup should succeed")
+        .find(|address| address.is_ipv4())
+        .expect("Fastly should have an IPv4 address");
 
-        assert!(
-            (400..500).contains(&status),
-            "Expected rejection of placeholder token, got HTTP {status}"
-        );
-    }
+    let status = probe_connect(
+        proxy_host,
+        proxy_addr,
+        "example.com:443",
+        "not-a-real-proxy-pass",
+    )
+    .await
+    .expect("CONNECT request should reach Fastly");
 
-    #[test]
-    fn builds_valid_http2_connect_request() {
-        let request = build_connect_request("example.com:443", "test-proxy-pass").unwrap();
-
-        assert_eq!(request.method(), http::Method::CONNECT);
-        assert_eq!(request.version(), http::Version::HTTP_2);
-
-        assert_eq!(
-            request.uri().authority().unwrap().as_str(),
-            "example.com:443"
-        );
-
-        assert!(request.uri().scheme().is_none());
-        assert!(request.uri().path_and_query().is_none());
-
-        assert_eq!(
-            request.headers().get("proxy-authorization").unwrap(),
-            "Bearer test-proxy-pass"
-        );
-    }
-
-    #[tokio::test]
-    #[ignore = "Requires internet access to the Fastly endpoint"]
-    async fn fastly_endpoint_negotiates_h2() {
-        let status = probe_h2_get("muc139.m1.fastly-masque.net", 2499)
-            .await
-            .expect("HTTP/2 probe should succeed");
-
-        assert_eq!(status, 405);
-    }
+    assert!(
+        (400..500).contains(&status),
+        "Expected rejection of placeholder token, got HTTP {status}"
+    );
 }

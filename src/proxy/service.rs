@@ -31,9 +31,10 @@ impl ProxyService {
         // Select a server in the requested country.
         let server = serverlist_client::select_server(&server_list, country_code)?;
 
-        println!(
-            "Selected VPN server: {} ({})",
-            server.hostname, server.country_code
+        log::info!(
+            "Selected proxy server: {} ({})",
+            server.hostname,
+            server.country_code
         );
 
         Ok(Self {

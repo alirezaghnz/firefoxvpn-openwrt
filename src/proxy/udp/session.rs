@@ -1,8 +1,9 @@
 use bytes::Bytes;
 use h2::{Ping, client::SendRequest, ext::Protocol};
 use http::{HeaderValue, Method, Request, Version};
+
 use std::{
-    net::Ipv6Addr,
+    net::{Ipv6Addr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -50,7 +51,11 @@ impl UdpHttp2Tunnel {
 
 impl UdpHttp2Session {
     /// Establish a dedicated TCP + TLS + HTTP/2 connection.
-    pub async fn connect(proxy_host: &str, proxy_port: u16) -> Result<Self, String> {
+    pub async fn connect(
+        proxy_host: &str,
+        proxy_port: u16,
+        proxy_addr: SocketAddr,
+    ) -> Result<Self, String> {
         let mut root_store = RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
@@ -65,13 +70,10 @@ impl UdpHttp2Session {
         let server_name = ServerName::try_from(proxy_host.to_owned())
             .map_err(|error| format!("Invalid TLS server name: {error}"))?;
 
-        let tcp_stream = tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            TcpStream::connect((proxy_host, proxy_port)),
-        )
-        .await
-        .map_err(|_| "UDP HTTP/2 TCP connection time out".to_string())?
-        .map_err(|error| format!("UDP HTTP/2 TCP connection failed: {error}"))?;
+        let tcp_stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(proxy_addr))
+            .await
+            .map_err(|_| "UDP HTTP/2 TCP connection time out".to_string())?
+            .map_err(|error| format!("UDP HTTP/2 TCP connection failed: {error}"))?;
 
         let tls_stream =
             tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(server_name, tcp_stream))
@@ -104,10 +106,10 @@ impl UdpHttp2Session {
 
             match result {
                 Ok(()) => {
-                    eprintln!("[UDP HTTP/2] Connection driver finished.");
+                    log::debug!("UDP HTTP/2 connection driver finished normally");
                 }
                 Err(error) => {
-                    eprintln!("[UDP HTTP/2] Connection failed: {error}");
+                    log::warn!("UDP HTTP/2 connection driver failed: {error}");
                 }
             }
         });
@@ -128,20 +130,20 @@ impl UdpHttp2Session {
                     Ok(Ok(_ping)) => {}
 
                     Ok(Err(error)) => {
-                        eprintln!("[UDP HTTP/2] Keepalive failed: {error}");
+                        log::warn!("UDP HTTP/2 keepalive failed: {error}");
                         keepalive_alive.store(false, Ordering::Release);
                         break;
                     }
 
                     Err(_) => {
-                        eprintln!("[UDP HTTP/2] Keepalive PONG timed out.");
+                        log::warn!("UDP HTTP/2 keepalive PONG timed out");
                         keepalive_alive.store(false, Ordering::Release);
                         break;
                     }
                 }
             }
         });
-        println!("[UDP HTTP/2] Dedicated session established: {proxy_host}:{proxy_port}");
+        log::info!("Dedicated UDP HTTP/2 session established: {proxy_host}:{proxy_port}");
 
         Ok(Self {
             proxy_host: proxy_host.to_string(),
@@ -176,24 +178,46 @@ impl UdpHttp2Session {
             proxy_pass,
         )?;
 
-        let mut sender = tokio::time::timeout(RESPONSE_TIMEOUT, self.sender.clone().ready())
+        let mut sender = match tokio::time::timeout(RESPONSE_TIMEOUT, self.sender.clone().ready())
             .await
-            .map_err(|_| "UDP HTTP/2 sender readliness timed out".to_string())?
-            .map_err(|error| format!("UDP HTTP/2 sender not ready : {error}"))?;
+        {
+            Ok(Ok(sender)) => sender,
+            Ok(Err(error)) => {
+                self.alive.store(false, Ordering::Release);
+                return Err(format!("UDP HTTP/2 sender is no longer ready: {error}"));
+            }
+            Err(_) => {
+                self.alive.store(false, Ordering::Release);
+                return Err(
+                    "UDP HTTP/2 sender readiness timed out; session marked unhealthy".to_string(),
+                );
+            }
+        };
 
         // Extended CONNECT must have been enabled by the server.
         if !sender.is_extended_connect_protocol_enabled() {
             return Err("Fastly did not enable HTTP/2 Extended CONNECT".into());
         }
 
-        let (response_future, send_stream) = sender
-            .send_request(request, false)
-            .map_err(|error| format!("Failed to send CONNECT-UDP request: {error}"))?;
+        let (response_future, send_stream) = match sender.send_request(request, false) {
+            Ok(value) => value,
+            Err(error) => {
+                self.alive.store(false, Ordering::Release);
+                return Err(format!("Failed to send CONNECT-UDP request: {error}"));
+            }
+        };
 
-        let response = tokio::time::timeout(RESPONSE_TIMEOUT, response_future)
-            .await
-            .map_err(|_| "CONNECT-UDP response timed out".to_string())?
-            .map_err(|error| format!("Failed to receive CONNECT-UDP response: {error}"))?;
+        let response = match tokio::time::timeout(RESPONSE_TIMEOUT, response_future).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => {
+                self.alive.store(false, Ordering::Release);
+                return Err(format!("Failed to receive CONNECT-UDP response: {error}"));
+            }
+            Err(_) => {
+                self.alive.store(false, Ordering::Release);
+                return Err("CONNECT-UDP response timed out; session marked unhealthy".to_string());
+            }
+        };
 
         let status = response.status();
 
@@ -224,10 +248,7 @@ impl UdpHttp2Session {
             .and_then(|value| value.to_str().ok());
 
         if capsule_protocol != Some("?1") {
-            eprintln!(
-                "[UDP HTTP/2] Warning: response did not confirm \
-                 Capsule-Protocol: ?1"
-            );
+            log::debug!("CONNECT-UDP response did not confirm Capsule-Protocol: ?1");
         }
 
         // Capsule streams must not carry ordinary HTTP content metadata.
@@ -243,7 +264,7 @@ impl UdpHttp2Session {
             }
         }
 
-        println!("[UDP HTTP/2] CONNECT-UDP established: {target_host}:{target_port}");
+        log::debug!("CONNECT-UDP established for {target_host}:{target_port}");
 
         Ok(UdpHttp2Tunnel {
             send_stream,
@@ -388,6 +409,23 @@ mod tests {
         assert_eq!(
             request.extensions().get::<Protocol>().unwrap().as_str(),
             "connect-udp"
+        );
+    }
+
+    #[test]
+    fn builds_connect_udp_request_for_ipv6_target() {
+        let request = build_connect_udp_request(
+            "proxy.example.net",
+            2499,
+            "2001:db8::42",
+            443,
+            "test-proxy-pass",
+        )
+        .unwrap();
+
+        assert_eq!(
+            request.uri().path(),
+            "/.well-known/masque/udp/2001%3Adb8%3A%3A42/443/"
         );
     }
 

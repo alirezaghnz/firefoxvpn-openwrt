@@ -42,12 +42,14 @@ impl AuthManager {
                                 *current_tokens = update_tokens;
                             }
                             Err(_) => {
-                                eprintln!("Token manager lock is unavailable");
+                                log::error!(
+                                    "Token manager lock is unavailable; background refresh stopped"
+                                );
                                 break;
                             }
                         },
                         Err(error) => {
-                            eprintln!("Token refresh check failed: {error}");
+                            log::warn!("Token refresh check failed: {error}");
                             thread::sleep(RETRY_INTERVAL);
                         }
                     }

@@ -6,6 +6,8 @@ const TOKEN_PATH: &str = "/etc/firefoxvpn/tokens.json";
 const PENDING_PATH: &str = "/etc/firefoxvpn/pending.json";
 
 fn main() {
+    firefoxvpn_openwrt::logger::init();
+
     let command = env::args().nth(1);
 
     match command.as_deref() {
@@ -102,6 +104,10 @@ fn main() {
             guardian_enroll();
         }
 
+        Some("--proxy-tun-test") => {
+            proxy_tun_test();
+        }
+
         Some(other) => {
             eprint!("Comman '{other}' doesn't exist.");
             eprint!("Run --help to see available commands.");
@@ -133,6 +139,10 @@ fn print_help() {
     println!("  --guardian-connect-test <CODE>  Test authenticated Fastly CONNECT");
     println!("  --guardian-enroll  Enroll Firefox Account with Guardian");
     println!("  --logout       Remove locally stored authentication data");
+    println!("  --tun-test         Test raw TUN packet handling");
+    println!("  --tun-stack-test   Start userspace TCP/IP stack test");
+    println!("  --tun-proxy-test [COUNTRY_CODE]  Test TUN TCP through Guardian");
+    println!("  --proxy-tun-test [COUNTRY_CODE]  Start SOCKS5 and TUN together");
 }
 
 fn print_version() {
@@ -620,12 +630,38 @@ fn run_guardian_connect_test(country_code: &str) -> Result<(), String> {
         .build()
         .map_err(|error| format!("Failed to create Tokio runtime: {error}"))?;
 
-    let status = runtime.block_on(http2::probe_connect(
-        &selected.hostname,
-        selected.port,
-        "example.com:80",
-        &proxy_pass.token,
-    ))?;
+    let status = runtime.block_on(async {
+        let resolved = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tokio::net::lookup_host((selected.hostname.as_str(), selected.port)),
+        )
+        .await
+        .map_err(|_| "Fastly DNS lookup timed out".to_string())?
+        .map_err(|error| format!("Fastly DNS lookup failed: {error}"))?;
+
+        let mut proxy_addrs: Vec<std::net::SocketAddr> =
+            resolved.filter(std::net::SocketAddr::is_ipv4).collect();
+
+        proxy_addrs.sort_unstable();
+        proxy_addrs.dedup();
+
+        let proxy_addr = *proxy_addrs.first().ok_or_else(|| {
+            format!(
+                "No IPv4 address found for Fastly endpoint {}",
+                selected.hostname
+            )
+        })?;
+
+        println!("Resolved Fastly endpoint: {proxy_addr}");
+
+        http2::probe_connect(
+            &selected.hostname,
+            proxy_addr,
+            "example.com:80",
+            &proxy_pass.token,
+        )
+        .await
+    })?;
 
     if !(200..300).contains(&status) {
         return Err(format!("Fastly rejected CONNECT with HTTP {status}"));
@@ -664,6 +700,33 @@ fn guardian_enroll() {
 
     if let Err(error) = result {
         eprintln!("Guardian enrollment failed: {error}");
+        process::exit(1);
+    }
+}
+
+fn proxy_tun_test() {
+    let country_code = env::args()
+        .nth(2)
+        .unwrap_or_else(|| "REC".to_string())
+        .to_uppercase();
+
+    if country_code != "REC"
+        && (country_code.len() != 2 || !country_code.chars().all(|c| c.is_ascii_alphabetic()))
+    {
+        eprintln!(
+            "Invalid location. Use a two-letter country code, e.g. DE, US, or omit it for Recommended"
+        );
+
+        process::exit(2);
+    }
+
+    println!("Starting combined SOCKS5 + TUN mode: {country_code}");
+
+    if let Err(error) = firefoxvpn_openwrt::proxy::start_with_tun(
+        std::path::PathBuf::from(TOKEN_PATH),
+        &country_code,
+    ) {
+        eprintln!("Combined proxy startup failed: {error}");
         process::exit(1);
     }
 }

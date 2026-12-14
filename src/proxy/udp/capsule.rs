@@ -3,7 +3,10 @@ use bytes::Bytes;
 const DATAGRAM_CAPSULE_TYPE: u64 = 0;
 const DATAGRAM_CONTEXT_ID: u64 = 0;
 
-// Maximum UDP payload: 65535-byte UDP datagram minus 8-byte UDP header.
+// Conservative shared payload cap: the IPv4 UDP maximum (65535-byte IP
+// packet minus the 20-byte IPv4 header and 8-byte UDP header). IPv6 permits a
+// slightly larger ordinary UDP payload, but this common limit keeps buffers
+// bounded consistently across both address families.
 pub const MAX_UDP_PAYLOAD: usize = 65_507;
 
 // Bound memory used by an incomplete capsule.
